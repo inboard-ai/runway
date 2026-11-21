@@ -1,0 +1,16 @@
+# Advisories accepted for cargo audit (read in addition to the hook's
+# --ignore flags). Each entry is reachable only through libsql 0.6's remote
+# (Turso) client stack: libsql -> hyper-rustls 0.25 / tonic -> rustls 0.22,
+# rustls-webpki 0.102, hyper 0.14 / h2 0.3. None has a fix within those major
+# versions; clearing them needs a libsql upgrade. Local SQLite deployments do
+# not use that stack. Same rationale as RUSTSEC-2026-0049 in concourse CI.md.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0258", # h2 0.3 unbounded empty DATA frames (via hyper 0.14)
+    "RUSTSEC-2026-0346", # rustls 0.22 Debug exposes TLS secrets
+    "RUSTSEC-2026-0349", # rustls 0.22 ServerHello downgrade
+    "RUSTSEC-2026-0098", # rustls-webpki 0.102 URI name constraints
+    "RUSTSEC-2026-0099", # rustls-webpki 0.102 wildcard name constraints
+    "RUSTSEC-2026-0104", # rustls-webpki 0.102 CRL parsing panic
+    "RUSTSEC-2026-0382", # rustls-webpki 0.102 distrusted intermediates
+]
