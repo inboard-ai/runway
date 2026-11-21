@@ -673,3 +673,148 @@ async fn server_rate_limits_by_ip() {
 
     assert!(got_429, "Expected at least one 429 Too Many Requests");
 }
+
+// ---------------------------------------------------------------------------
+// Session tokens: sliding refresh, revocation hook, RFC 6750 challenges
+// ---------------------------------------------------------------------------
+
+const AUTH_SECRET: &str = "session-secret-that-is-at-least-32b!";
+
+/// Rejects tokens whose `sid` is "revoked".
+struct RevokedSid;
+
+impl runway::auth::Revocation for RevokedSid {
+    fn check(&self, claims: &runway::auth::Claims) -> runway::Result<()> {
+        match claims.sid.as_deref() {
+            Some("revoked") => Err(runway::Error::TokenRevoked),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn session_auth(sliding_refresh: bool) -> config::Auth {
+    config::Auth {
+        jwt_secret: AUTH_SECRET.to_string(),
+        token_expiry_days: 1,
+        leeway: 0,
+        sliding_refresh,
+        revocation: Some(std::sync::Arc::new(RevokedSid)),
+        ..Default::default()
+    }
+}
+
+/// A server with `/me`, which answers the caller's user id.
+async fn start_auth_server(auth: config::Auth) -> server::Server {
+    let config = config::Config::new(
+        config::Server {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            ..Default::default()
+        },
+        config::Database {
+            url: ":memory:".to_string(),
+        },
+        auth,
+    );
+    let mut router = runway::Router::new();
+    router.get("/me", |ctx| async move {
+        let claims = ctx.require_claims()?;
+        runway::response::ok(&serde_json::json!({ "sub": claims.sub, "sid": claims.sid }))
+    });
+    server::start(config, None, router.into_handle())
+        .await
+        .expect("failed to start auth test server")
+}
+
+/// A token past half its life (so sliding refresh would re-mint it).
+fn aged_token(sid: Option<&str>, exp_offset: i64) -> String {
+    let now = jiff::Timestamp::now().as_second();
+    let mut claims =
+        serde_json::json!({ "sub": "user-1", "iat": now - 1000, "exp": now + exp_offset });
+    if let Some(sid) = sid {
+        claims["sid"] = serde_json::json!(sid);
+    }
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(AUTH_SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+async fn get_me(addr: SocketAddr, token: Option<&str>) -> String {
+    let auth = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let request = format!("GET /me HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n");
+    String::from_utf8_lossy(&raw_request(addr, request.as_bytes()).await).into_owned()
+}
+
+/// Concourse-style servers disable sliding refresh: an aged token gets no
+/// `x-refresh-token`, so a short session token is never extended.
+#[tokio::test]
+async fn sliding_refresh_off_never_remints() {
+    let server = start_auth_server(session_auth(false)).await;
+    let response = get_me(server.addr(), Some(&aged_token(Some("live"), 200))).await;
+    server.shutdown().await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("x-refresh-token"),
+        "sliding_refresh=false must not re-mint:\n{response}"
+    );
+}
+
+/// With sliding refresh on (the default), the re-minted token keeps its `sid`.
+#[tokio::test]
+async fn sliding_refresh_on_keeps_the_session() {
+    let server = start_auth_server(session_auth(true)).await;
+    let response = get_me(server.addr(), Some(&aged_token(Some("live"), 200))).await;
+    server.shutdown().await.unwrap();
+    let fresh = response
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-refresh-token")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_else(|| panic!("expected x-refresh-token:\n{response}"));
+    let claims = runway::auth::verify_token(&session_auth(true), &fresh).unwrap();
+    assert_eq!(claims.sid.as_deref(), Some("live"));
+}
+
+/// The hook runs inside `require_user_id`/`require_claims`, so a revoked
+/// `sid` is refused with an RFC 6750 `invalid_token` challenge.
+#[tokio::test]
+async fn revoked_session_is_refused_with_invalid_token() {
+    let server = start_auth_server(session_auth(false)).await;
+    let revoked = get_me(server.addr(), Some(&aged_token(Some("revoked"), 200))).await;
+    let live = get_me(server.addr(), Some(&aged_token(Some("live"), 200))).await;
+    server.shutdown().await.unwrap();
+    assert!(revoked.starts_with("HTTP/1.1 401"), "{revoked}");
+    assert!(
+        revoked.contains(r#"error="invalid_token""#),
+        "revoked token lacks the invalid_token challenge:\n{revoked}"
+    );
+    assert!(live.starts_with("HTTP/1.1 200"), "{live}");
+}
+
+/// Expired and malformed tokens get `invalid_token`; a request without a
+/// token gets a bare `Bearer` challenge (RFC 6750 §3.1).
+#[tokio::test]
+async fn unauthorized_responses_carry_bearer_challenges() {
+    let server = start_auth_server(session_auth(false)).await;
+    let expired = get_me(server.addr(), Some(&aged_token(None, -1))).await;
+    let garbage = get_me(server.addr(), Some("not-a-token")).await;
+    let missing = get_me(server.addr(), None).await;
+    server.shutdown().await.unwrap();
+    for response in [&expired, &garbage] {
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        assert!(response.contains(r#"error="invalid_token""#), "{response}");
+    }
+    assert!(missing.starts_with("HTTP/1.1 401"), "{missing}");
+    let challenge = missing
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("www-authenticate:"))
+        .unwrap_or_else(|| panic!("missing token lacks a challenge:\n{missing}"));
+    assert!(!challenge.contains("error="), "{challenge}");
+}

@@ -35,6 +35,12 @@ impl Context {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
+    /// The verified claims of the `Authorization: Bearer` header, running the
+    /// same checks (including the revocation hook) as HTTP routes.
+    pub fn require_claims(&self) -> crate::Result<crate::auth::Claims> {
+        crate::auth::extract_claims(&self.headers, self.config.auth())
+    }
+
     /// Get a route parameter by name.
     pub fn param(&self, name: &str) -> Option<&str> {
         self.params.get(name).map(|s| s.as_str())

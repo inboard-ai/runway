@@ -363,11 +363,13 @@ async fn handle_request(
     };
 
     // Sliding window token refresh: if the token is past half its lifetime,
-    // issue a fresh one so active sessions don't expire.
-    if let Some(ref token) = bearer_token
+    // issue a fresh one (keeping its session) so active sessions don't expire.
+    // Servers with their own refresh grant turn this off.
+    if state.config.auth().sliding_refresh
+        && let Some(ref token) = bearer_token
         && let Ok(claims) = crate::auth::verify_token(state.config.auth(), token)
         && crate::auth::should_refresh(&claims)
-        && let Ok(fresh) = crate::auth::create_token(state.config.auth(), &claims.sub)
+        && let Ok(fresh) = crate::auth::renew(state.config.auth(), &claims)
     {
         response
             .headers_mut()

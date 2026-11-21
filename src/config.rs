@@ -148,6 +148,24 @@ pub struct Auth {
     /// Path to public key file (PEM) for RS256/ES256.
     #[serde(default)]
     pub jwt_public_key_path: Option<String>,
+
+    /// Clock skew tolerated when checking `exp`, in seconds. Defaults to 60,
+    /// jsonwebtoken's own default; set 0 to make short test lifetimes exact.
+    #[serde(default = "default_leeway")]
+    pub leeway: u64,
+
+    /// Re-mint a token in `x-refresh-token` once it is past half its life
+    /// (default `true`). Servers that issue short session-bound access
+    /// tokens with their own refresh grant turn this off, because a re-mint
+    /// would extend a token past the session's control.
+    #[serde(default = "default_true")]
+    pub sliding_refresh: bool,
+
+    /// Rejects tokens that verify but are no longer live, such as tokens of a
+    /// revoked session. The application installs it at startup; it is never
+    /// read from configuration.
+    #[serde(skip)]
+    pub revocation: Option<Arc<dyn crate::auth::Revocation>>,
 }
 
 /// Supported JWT signing algorithms.
@@ -170,6 +188,9 @@ impl std::fmt::Debug for Auth {
             .field("jwt_algorithm", &self.jwt_algorithm)
             .field("jwt_private_key_path", &self.jwt_private_key_path)
             .field("jwt_public_key_path", &self.jwt_public_key_path)
+            .field("leeway", &self.leeway)
+            .field("sliding_refresh", &self.sliding_refresh)
+            .field("revocation", &self.revocation.is_some())
             .finish()
     }
 }
@@ -185,8 +206,19 @@ impl Default for Auth {
             jwt_algorithm: JwtAlgorithm::default(),
             jwt_private_key_path: None,
             jwt_public_key_path: None,
+            leeway: default_leeway(),
+            sliding_refresh: true,
+            revocation: None,
         }
     }
+}
+
+fn default_leeway() -> u64 {
+    60
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Rate limiting configuration.
@@ -403,6 +435,19 @@ mod tests {
         assert!(auth.jwt_issuer.is_none());
         assert!(auth.jwt_audience.is_none());
         assert_eq!(auth.jwt_algorithm, JwtAlgorithm::HS256);
+        assert_eq!(auth.leeway, 60);
+        assert!(auth.sliding_refresh);
+        assert!(auth.revocation.is_none());
+    }
+
+    #[test]
+    fn auth_session_settings_parse_from_toml() {
+        let auth: Auth = toml::from_str("leeway = 0\nsliding_refresh = false\n").unwrap();
+        assert_eq!(auth.leeway, 0);
+        assert!(!auth.sliding_refresh);
+        let defaults: Auth = toml::from_str("").unwrap();
+        assert_eq!(defaults.leeway, 60);
+        assert!(defaults.sliding_refresh);
     }
 
     #[test]

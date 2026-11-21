@@ -111,6 +111,12 @@ impl Context {
         crate::auth::extract_user_id(&self.headers, self.config.auth())
     }
 
+    /// The verified claims of the request's bearer token (including `sid`),
+    /// or the verification error.
+    pub fn require_claims(&self) -> Result<crate::auth::Claims> {
+        crate::auth::extract_claims(&self.headers, self.config.auth())
+    }
+
     /// Get the database handle if available.
     pub fn db(&self) -> Option<&crate::db::Handle> {
         self.db.as_ref()

@@ -15,6 +15,16 @@ pub enum Error {
     #[error("Token expired")]
     TokenExpired,
 
+    /// A bearer token was presented but is malformed or badly signed, or
+    /// fails the issuer or audience checks.
+    #[error("Invalid token")]
+    InvalidToken,
+
+    /// A bearer token verified but the application's revocation hook rejected
+    /// it, for example because its session was revoked.
+    #[error("Token revoked")]
+    TokenRevoked,
+
     #[error("Forbidden: cannot {action} {resource}")]
     Forbidden { resource: String, action: String },
 
@@ -69,9 +79,11 @@ impl Error {
     pub fn status_code(&self) -> StatusCode {
         match self {
             // Auth errors -> 401/403
-            Error::Unauthorized | Error::InvalidCredentials | Error::TokenExpired => {
-                StatusCode::UNAUTHORIZED
-            }
+            Error::Unauthorized
+            | Error::InvalidCredentials
+            | Error::TokenExpired
+            | Error::InvalidToken
+            | Error::TokenRevoked => StatusCode::UNAUTHORIZED,
             Error::Forbidden { .. } => StatusCode::FORBIDDEN,
 
             // Data errors -> 4xx
@@ -95,9 +107,29 @@ impl Error {
         }
     }
 
+    /// The RFC 6750 `WWW-Authenticate` challenge for this error, if any.
+    ///
+    /// A request without credentials gets a bare `Bearer` challenge; a
+    /// presented token that is expired, invalid or revoked gets
+    /// `error="invalid_token"`, which tells a client to refresh and retry.
+    pub fn challenge(&self) -> Option<&'static str> {
+        match self {
+            Error::Unauthorized => Some("Bearer"),
+            Error::TokenExpired => {
+                Some(r#"Bearer error="invalid_token", error_description="expired""#)
+            }
+            Error::TokenRevoked => {
+                Some(r#"Bearer error="invalid_token", error_description="revoked""#)
+            }
+            Error::InvalidToken => Some(r#"Bearer error="invalid_token""#),
+            _ => None,
+        }
+    }
+
     /// Convert error into HTTP response.
     pub fn into_response(self) -> crate::response::HttpResponse {
         let status = self.status_code();
+        let challenge = self.challenge();
         let message = if status.is_server_error() {
             tracing::error!("Internal error: {self}");
             "Internal server error".to_string()
@@ -108,9 +140,13 @@ impl Error {
             "error": message
         });
 
-        hyper::Response::builder()
+        let mut builder = hyper::Response::builder()
             .status(status)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(challenge) = challenge {
+            builder = builder.header("WWW-Authenticate", challenge);
+        }
+        builder
             .body(crate::response::Body::full(bytes::Bytes::from(
                 body.to_string(),
             )))
