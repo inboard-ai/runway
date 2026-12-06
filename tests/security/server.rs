@@ -14,6 +14,9 @@ use tokio::net::TcpStream;
 // Harness
 // ---------------------------------------------------------------------------
 
+/// The body limit of the test server's `/upload` route (32 MiB).
+const UPLOAD_LIMIT: usize = 32 * 1024 * 1024;
+
 /// Start a test server on a random port with `/echo` (POST), `/ping` (GET),
 /// and `/panic` (GET) routes using default config (no CORS, no HSTS).
 async fn start_test_server() -> server::Server {
@@ -46,6 +49,11 @@ async fn start_test_server_with_config(server_cfg: config::Server) -> server::Se
             "echoed": input
         }))
     });
+
+    router.post("/upload", |ctx| async move {
+        runway::response::ok(&serde_json::json!({ "length": ctx.body.len() }))
+    });
+    router.body_limit(runway::Method::POST, "/upload", UPLOAD_LIMIT);
 
     router.get("/ping", |_ctx| async move {
         runway::response::ok(&serde_json::json!({ "pong": true }))
@@ -115,6 +123,88 @@ async fn server_rejects_oversized_body() {
         response_str.contains("413"),
         "Expected 413 Payload Too Large, got:\n{response_str}"
     );
+}
+
+/// A POST of `length` bytes to `path`, headers and body.
+fn post_bytes(path: &str, length: usize) -> Vec<u8> {
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    request.resize(request.len() + length, b'x');
+    request
+}
+
+/// A route with its own body limit accepts a body up to that limit, past the
+/// server's 1 MiB default.
+#[tokio::test]
+async fn route_body_limit_accepts_its_limit() {
+    let server = start_test_server().await;
+    let response = raw_request(server.addr(), &post_bytes("/upload", UPLOAD_LIMIT)).await;
+    let response_str = String::from_utf8_lossy(&response);
+    server.shutdown().await.unwrap();
+
+    assert!(
+        response_str.starts_with("HTTP/1.1 200"),
+        "got:\n{response_str}"
+    );
+    assert!(
+        response_str.contains(&format!("\"length\":{UPLOAD_LIMIT}")),
+        "got:\n{response_str}"
+    );
+}
+
+/// A route with its own body limit still refuses a body past it.
+#[tokio::test]
+async fn route_body_limit_refuses_past_its_limit() {
+    let server = start_test_server().await;
+    let response = raw_request(
+        server.addr(),
+        format!(
+            "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            UPLOAD_LIMIT + 1
+        )
+        .as_bytes(),
+    )
+    .await;
+    let response_str = String::from_utf8_lossy(&response);
+    server.shutdown().await.unwrap();
+
+    assert!(response_str.contains("413"), "got:\n{response_str}");
+}
+
+/// Routes without a limit of their own keep refusing bodies past 1 MiB, even
+/// beside a route with a larger one.
+#[tokio::test]
+async fn other_routes_keep_the_default_body_limit() {
+    let server = start_test_server().await;
+    let response = raw_request(
+        server.addr(),
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let response_str = String::from_utf8_lossy(&response);
+    server.shutdown().await.unwrap();
+
+    assert!(response_str.contains("413"), "got:\n{response_str}");
+}
+
+/// A chunked body without a Content-Length is cut off at the default limit too.
+#[tokio::test]
+async fn chunked_body_past_default_limit_is_refused() {
+    let server = start_test_server().await;
+    let chunk = vec![b'x'; 1_048_577];
+    let mut request =
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+    request.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+    request.extend_from_slice(&chunk);
+    request.extend_from_slice(b"\r\n0\r\n\r\n");
+    let response = raw_request(server.addr(), &request).await;
+    let response_str = String::from_utf8_lossy(&response);
+    server.shutdown().await.unwrap();
+
+    assert!(response_str.contains("413"), "got:\n{response_str}");
 }
 
 /// The server should limit the number of concurrent connections. Opening 200

@@ -137,6 +137,8 @@ pub type Handler = Box<dyn Fn(Context) -> BoxFuture<'static, Result<HttpResponse
 /// A registered route with method-specific handlers.
 struct RouteEntry {
     handlers: HashMap<Method, Handler>,
+    /// Body limits, in bytes, that replace the server's default for a method.
+    body_limits: HashMap<Method, usize>,
 }
 
 /// HTTP router for registering and dispatching requests.
@@ -182,6 +184,7 @@ impl Router {
             let idx = self.entries.len();
             self.entries.push(RouteEntry {
                 handlers: HashMap::new(),
+                body_limits: HashMap::new(),
             });
             if let Err(e) = self.routes.insert(path, idx) {
                 if cfg!(debug_assertions) {
@@ -197,6 +200,30 @@ impl Router {
         // Add handler for this method
         let boxed: Handler = Box::new(move |ctx| Box::pin(handler(ctx)));
         self.entries[entry_idx].handlers.insert(method, boxed);
+    }
+
+    /// Let `method` requests to `path` carry bodies of up to `bytes`, in place
+    /// of the server's 1 MiB default. The limit may be larger or smaller than
+    /// the default; every other route keeps the default.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if no handler is registered for `method` and
+    /// `path`: register the route first.
+    pub fn body_limit(&mut self, method: Method, path: &str, bytes: usize) {
+        let entry = self
+            .path_index
+            .get(path)
+            .map(|&idx| &mut self.entries[idx])
+            .filter(|entry| entry.handlers.contains_key(&method));
+        let Some(entry) = entry else {
+            if cfg!(debug_assertions) {
+                panic!("body limit for unregistered route {method} \"{path}\"");
+            }
+            tracing::error!("body limit for unregistered route {method} \"{path}\" — skipping");
+            return;
+        };
+        entry.body_limits.insert(method, bytes);
     }
 
     /// Convenience method for GET requests.
@@ -395,6 +422,16 @@ impl Handle {
             }
             Err(_) => None,
         }
+    }
+
+    /// The body limit registered for `method` requests to `path`, if the
+    /// route has one of its own.
+    pub fn body_limit(&self, method: &Method, path: &str) -> Option<usize> {
+        let matched = self.routes.at(path).ok()?;
+        self.entries[*matched.value]
+            .body_limits
+            .get(method)
+            .copied()
     }
 
     /// Match a request to a route.

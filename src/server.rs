@@ -23,7 +23,8 @@ use crate::db;
 use crate::router::{Context, Handle, RouteMatch};
 use crate::upgrade;
 
-/// Maximum request body size in bytes (1 MB).
+/// Maximum request body size in bytes (1 MiB), unless the route sets its own
+/// with [`Router::body_limit`](crate::Router::body_limit).
 const MAX_BODY_SIZE: usize = 1_048_576;
 
 /// Maximum number of concurrent connections.
@@ -248,10 +249,15 @@ async fn handle_request(
         }
     }
 
+    let body_limit = state
+        .router
+        .body_limit(&parts.method, parts.uri.path())
+        .unwrap_or(MAX_BODY_SIZE);
+
     // Reject oversized bodies early via Content-Length header
     if let Some(cl) = parts.headers.get(hyper::header::CONTENT_LENGTH)
         && let Ok(len) = cl.to_str().unwrap_or("0").parse::<usize>()
-        && len > MAX_BODY_SIZE
+        && len > body_limit
     {
         let mut response = Response::builder()
             .status(StatusCode::PAYLOAD_TOO_LARGE)
@@ -266,7 +272,7 @@ async fn handle_request(
     }
 
     // Read body with size limit (fallback for chunked encoding)
-    let body_bytes = match BodyExt::collect(Limited::new(body, MAX_BODY_SIZE)).await {
+    let body_bytes = match BodyExt::collect(Limited::new(body, body_limit)).await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             let mut response = Response::builder()
