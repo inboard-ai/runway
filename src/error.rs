@@ -92,7 +92,9 @@ impl Error {
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::UnsupportedMediaType { .. } => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Error::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Error::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::ServiceUnavailable(_) | Error::Database(concourse_db::Error::Busy) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Error::GatewayTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
 
             // Config errors -> 500 (shouldn't happen at runtime)
@@ -130,7 +132,10 @@ impl Error {
     pub fn into_response(self) -> crate::response::HttpResponse {
         let status = self.status_code();
         let challenge = self.challenge();
-        let message = if status.is_server_error() {
+        let busy = matches!(self, Error::Database(concourse_db::Error::Busy));
+        let message = if busy {
+            "database_busy".to_string()
+        } else if status.is_server_error() {
             tracing::error!("Internal error: {self}");
             "Internal server error".to_string()
         } else {
@@ -143,6 +148,9 @@ impl Error {
         let mut builder = hyper::Response::builder()
             .status(status)
             .header("Content-Type", "application/json");
+        if busy {
+            builder = builder.header(hyper::header::RETRY_AFTER, "1");
+        }
         if let Some(challenge) = challenge {
             builder = builder.header("WWW-Authenticate", challenge);
         }
@@ -156,3 +164,19 @@ impl Error {
 
 /// Result type alias using runway's Error.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn definite_database_busy_returns_a_retryable_machine_readable_response() {
+        let response = Error::from(concourse_db::Error::Busy).into_response();
+        assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[hyper::header::RETRY_AFTER], "1");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, serde_json::json!({"error": "database_busy"}));
+    }
+}

@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "concourse-db"
 version = "0.1.0"
-source = "git+https://github.com/inboard-ai/concourse-db.git?branch=main#de2dfdad622cd96ad6f6f19a38e5d26ff3620416"
+source = "git+https://github.com/inboard-ai/concourse-db.git?branch=main#d7dbb4f879ab19c4ddd8d722e098d46b9534f0d9"
 dependencies = [
  "libsql",
  "thiserror 2.0.18",
