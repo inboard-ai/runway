@@ -284,6 +284,7 @@ async fn server_rejects_excess_connections() {
                 Ok(Ok(n)) if n > 0 => {
                     let resp = String::from_utf8_lossy(&buf[..n]);
                     if resp.contains("503") {
+                        assert!(resp.to_ascii_lowercase().contains("x-request-id: "));
                         service_unavailable += 1;
                     }
                 }

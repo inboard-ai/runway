@@ -143,6 +143,7 @@ async fn handle_request(
     req: Request<Incoming>,
     state: Arc<State>,
     remote_addr: SocketAddr,
+    admitted: bool,
 ) -> Result<HttpResponse, std::convert::Infallible> {
     let start = std::time::Instant::now();
     let request_id = req
@@ -155,7 +156,18 @@ async fn handle_request(
         .router
         .pattern(req.uri().path(), is_websocket_upgrade(&req));
     let method = req.method().clone();
-    let mut response = dispatch(req, &state, remote_addr, request_id).await;
+    let mut response = if admitted {
+        dispatch(req, &state, remote_addr, request_id).await
+    } else {
+        let mut reply = crate::response::json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "Service unavailable"}),
+        )
+        .expect("static error response");
+        let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+        add_standard_headers(&mut reply, origin, state.config.server());
+        Cause::new("connection_limit").attach(reply)
+    };
     response.headers_mut().insert(
         "x-request-id",
         request_id.to_string().parse().expect("ASCII UUID"),
@@ -228,12 +240,15 @@ async fn dispatch(
             };
 
             // Spawn the handler — it runs after the 101 response is sent
-            tokio::spawn(async move {
-                match on_upgrade.await {
-                    Ok(upgraded) => handler(ctx, upgraded).await,
-                    Err(_) => error!(%request_id, "WebSocket upgrade failed"),
+            tokio::spawn(
+                async move {
+                    match on_upgrade.await {
+                        Ok(upgraded) => handler(ctx, upgraded).await,
+                        Err(_) => error!(%request_id, "WebSocket upgrade failed"),
+                    }
                 }
-            });
+                .instrument(tracing::info_span!("upgrade", %request_id)),
+            );
 
             // Return 101 Switching Protocols
             let mut response = Response::builder()
@@ -447,51 +462,22 @@ pub async fn start(
                     let (stream, remote_addr) = result?;
                     let io = TokioIo::new(stream);
 
-                    match semaphore.clone().try_acquire_owned() {
-                        Ok(permit) => {
-                            let state = Arc::clone(&state);
-                            join_set.spawn(async move {
-                                let service = service_fn(move |req| {
-                                    let state = Arc::clone(&state);
-                                    handle_request(req, state, remote_addr)
-                                });
-
-                                let mut builder = auto::Builder::new(TokioExecutor::new());
-                                builder.http1()
-                                    .timer(TokioTimer::new())
-                                    .header_read_timeout(HEADER_READ_TIMEOUT);
-
-                                if let Err(e) = builder.serve_connection_with_upgrades(io, service).await {
-                                    error!("Error serving connection from {}: {}", remote_addr, e);
-                                }
-
-                                drop(permit);
-                            });
+                    let permit = semaphore.clone().try_acquire_owned().ok();
+                    let state = Arc::clone(&state);
+                    join_set.spawn(async move {
+                        let admitted = permit.is_some();
+                        let service = service_fn(move |req| {
+                            handle_request(req, Arc::clone(&state), remote_addr, admitted)
+                        });
+                        let mut builder = auto::Builder::new(TokioExecutor::new());
+                        builder.http1()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(HEADER_READ_TIMEOUT);
+                        if builder.serve_connection_with_upgrades(io, service).await.is_err() {
+                            error!(%remote_addr, "connection failed");
                         }
-                        Err(_) => {
-                            warn!("Connection limit reached, rejecting {}", remote_addr);
-                            join_set.spawn(async move {
-                                let service = service_fn(|_req: Request<Incoming>| async {
-                                    Ok::<_, std::convert::Infallible>(
-                                        Response::builder()
-                                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                                            .header("Content-Type", "application/json")
-                                            .body(Body::full(Bytes::from(
-                                                r#"{"error":"Service unavailable"}"#,
-                                            )))
-                                            .unwrap(),
-                                    )
-                                });
-
-                                let mut builder = auto::Builder::new(TokioExecutor::new());
-                                builder.http1()
-                                    .timer(TokioTimer::new())
-                                    .header_read_timeout(HEADER_READ_TIMEOUT);
-
-                                let _ = builder.serve_connection_with_upgrades(io, service).await;
-                            });
-                        }
-                    }
+                        drop(permit);
+                    });
                 }
                 // Reap completed tasks from the JoinSet
                 Some(result) = join_set.join_next() => {

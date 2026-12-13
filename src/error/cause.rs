@@ -68,6 +68,13 @@ impl From<&concourse_db::Error> for Cause {
                 libsql::Error::ConnectionFailed(_) => Self::new("database_connection"),
                 libsql::Error::QueryReturnedNoRows => Self::new("no_rows"),
                 libsql::Error::Sqlite3SyntaxError(..) => Self::new("sql_syntax"),
+                libsql::Error::NullValue => Self::new("null_value"),
+                libsql::Error::InvalidColumnName(_)
+                | libsql::Error::ColumnNotFound(_)
+                | libsql::Error::InvalidColumnIndex => Self::new("missing_column"),
+                libsql::Error::InvalidColumnType => Self::new("column_type"),
+                libsql::Error::ToSqlConversionFailure(_) => Self::new("sql_conversion"),
+                libsql::Error::Sqlite3ParserError(_) => Self::new("sql_parser"),
                 _ => Self::new("libsql"),
             },
         }

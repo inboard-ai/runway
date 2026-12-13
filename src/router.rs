@@ -200,7 +200,11 @@ impl Router {
         };
 
         // Add handler for this method
-        let boxed: Handler = Box::new(move |ctx| Box::pin(handler(ctx)));
+        let handler = Arc::new(handler);
+        let boxed: Handler = Box::new(move |ctx| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(ctx).await })
+        });
         self.entries[entry_idx].handlers.insert(method, boxed);
     }
 
