@@ -63,6 +63,7 @@ async fn start_test_server_with_config(server_cfg: config::Server) -> server::Se
         panic!("test panic");
     });
 
+    router.upgrade("/room/{id}", |_, _| async {});
     router.get("/slow", |_ctx| async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         runway::response::ok(&serde_json::json!({ "slow": true }))
@@ -85,6 +86,50 @@ async fn raw_request(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
     )
     .await;
     buf
+}
+
+#[tokio::test]
+async fn request_ids_survive_early_returns_panics_and_upgrades() {
+    let server = start_test_server().await;
+    for (head, headers, status) in [
+        ("GET /panic", "Connection: close", 500),
+        ("GET /unknown", "Connection: close", 404),
+        (
+            "POST /echo",
+            "Content-Length: 10485760\r\nConnection: close",
+            413,
+        ),
+        (
+            "GET /room/test",
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            101,
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4();
+        let payload = format!(
+            "{head} HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: {id}\r\n{headers}\r\n\r\n"
+        );
+        let reply = raw_request(server.addr(), payload.as_bytes()).await;
+        let reply = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+        assert!(reply.starts_with(&format!("http/1.1 {status} ")), "{reply}");
+        assert!(
+            reply
+                .lines()
+                .any(|line| line == format!("x-request-id: {id}"))
+        );
+    }
+    for header in ["", "X-Request-Id: untrusted-input\r\n"] {
+        let payload =
+            format!("GET /ping HTTP/1.1\r\nHost: localhost\r\n{header}Connection: close\r\n\r\n");
+        let reply = raw_request(server.addr(), payload.as_bytes()).await;
+        let reply = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+        let id = reply
+            .lines()
+            .find_map(|line| line.strip_prefix("x-request-id: "))
+            .unwrap();
+        assert!(uuid::Uuid::try_parse(id).is_ok());
+    }
+    server.shutdown().await.unwrap();
 }
 
 /// Send a partial request and return the open stream (for slowloris-style tests).

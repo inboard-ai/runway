@@ -16,7 +16,9 @@ use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, warn};
+
+use crate::error::Cause;
 
 use crate::config::Config;
 use crate::db;
@@ -138,12 +140,57 @@ fn websocket_accept_key(key: &str) -> String {
 
 /// Handle an incoming HTTP request.
 async fn handle_request(
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
     state: Arc<State>,
     remote_addr: SocketAddr,
 ) -> Result<HttpResponse, std::convert::Infallible> {
     let start = std::time::Instant::now();
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| uuid::Uuid::try_parse(s).ok())
+        .unwrap_or_else(uuid::Uuid::now_v7);
+    let route = state
+        .router
+        .pattern(req.uri().path(), is_websocket_upgrade(&req));
+    let method = req.method().clone();
+    let mut response = dispatch(req, &state, remote_addr, request_id).await;
+    response.headers_mut().insert(
+        "x-request-id",
+        request_id.to_string().parse().expect("ASCII UUID"),
+    );
+    let status = response.status();
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if status.is_server_error() || status.is_client_error() {
+        let cause = response
+            .extensions()
+            .get::<Cause>()
+            .copied()
+            .unwrap_or_else(|| Cause::new(status.canonical_reason().unwrap_or("http")));
+        macro_rules! failure {
+            ($level:ident) => {
+                $level!(%request_id, %method, route, status = status.as_u16(), cause = cause.kind,
+                    error_code = cause.code, latency_ms, %remote_addr, "request failed")
+            };
+        }
+        if status.is_server_error() {
+            failure!(error);
+        } else {
+            failure!(warn);
+        }
+    } else {
+        info!(%request_id, %method, route, status = status.as_u16(), latency_ms, %remote_addr, "request completed");
+    }
+    Ok(response)
+}
 
+async fn dispatch(
+    mut req: Request<Incoming>,
+    state: &State,
+    remote_addr: SocketAddr,
+    request_id: uuid::Uuid,
+) -> HttpResponse {
     // --- WebSocket upgrade: intercept BEFORE consuming the body ---
     if is_websocket_upgrade(&req) {
         let path = req.uri().path().to_string();
@@ -184,7 +231,7 @@ async fn handle_request(
             tokio::spawn(async move {
                 match on_upgrade.await {
                     Ok(upgraded) => handler(ctx, upgraded).await,
-                    Err(e) => error!("WebSocket upgrade failed: {e}"),
+                    Err(_) => error!(%request_id, "WebSocket upgrade failed"),
                 }
             });
 
@@ -198,27 +245,11 @@ async fn handle_request(
                 .unwrap();
             add_standard_headers(&mut response, origin.as_deref(), state.config.server());
 
-            info!(
-                method = "GET",
-                path = %path,
-                status = 101u16,
-                latency_ms = start.elapsed().as_secs_f64() * 1000.0,
-                remote_addr = %remote_addr,
-                "websocket upgrade"
-            );
-            return Ok(response);
+            return response;
         }
     }
 
     let (parts, body) = req.into_parts();
-
-    // Generate or propagate request ID
-    let request_id = parts
-        .headers
-        .get("X-Request-Id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| uuid::Uuid::try_parse(s).ok())
-        .unwrap_or_else(uuid::Uuid::now_v7);
 
     // Extract Origin header for CORS before parts are consumed
     let origin = parts
@@ -242,10 +273,7 @@ async fn handle_request(
                 .headers_mut()
                 .insert("Retry-After", retry_after.to_string().parse().unwrap());
             add_standard_headers(&mut response, origin.as_deref(), state.config.server());
-            response
-                .headers_mut()
-                .insert("X-Request-Id", request_id.to_string().parse().unwrap());
-            return Ok(response);
+            return response;
         }
     }
 
@@ -265,10 +293,7 @@ async fn handle_request(
             .body(Body::full(Bytes::from(r#"{"error":"Payload too large"}"#)))
             .unwrap();
         add_standard_headers(&mut response, origin.as_deref(), state.config.server());
-        response
-            .headers_mut()
-            .insert("X-Request-Id", request_id.to_string().parse().unwrap());
-        return Ok(response);
+        return response;
     }
 
     // Read body with size limit (fallback for chunked encoding)
@@ -281,10 +306,7 @@ async fn handle_request(
                 .body(Body::full(Bytes::from(r#"{"error":"Payload too large"}"#)))
                 .unwrap();
             add_standard_headers(&mut response, origin.as_deref(), state.config.server());
-            response
-                .headers_mut()
-                .insert("X-Request-Id", request_id.to_string().parse().unwrap());
-            return Ok(response);
+            return response;
         }
     };
 
@@ -301,20 +323,7 @@ async fn handle_request(
             .body(Body::empty())
             .unwrap();
         add_standard_headers(&mut response, origin.as_deref(), state.config.server());
-        response
-            .headers_mut()
-            .insert("X-Request-Id", request_id.to_string().parse().unwrap());
-        let elapsed = start.elapsed();
-        info!(
-            method = %method,
-            path = %path,
-            status = 204u16,
-            latency_ms = elapsed.as_secs_f64() * 1000.0,
-            request_id = %request_id,
-            remote_addr = %remote_addr,
-            "request completed"
-        );
-        return Ok(response);
+        return response;
     }
 
     // Match route
@@ -333,26 +342,18 @@ async fn handle_request(
             };
 
             // Wrap handler in tokio::spawn to catch panics (F12)
-            match tokio::spawn(handler(ctx)).await {
+            let span = tracing::info_span!("request", %request_id);
+            match tokio::spawn(handler(ctx).instrument(span)).await {
                 Ok(Ok(response)) => response,
                 Ok(Err(e)) => e.into_response(),
                 Err(join_error) => {
-                    let panic_msg = if let Ok(reason) = join_error.try_into_panic() {
-                        if let Some(s) = reason.downcast_ref::<&str>() {
-                            s.to_string()
-                        } else if let Some(s) = reason.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "unknown panic".to_string()
-                        }
+                    let cause = if join_error.is_panic() {
+                        "handler_panic"
                     } else {
-                        "task cancelled".to_string()
+                        "handler_cancelled"
                     };
-                    error!(
-                        request_id = %request_id,
-                        "handler panicked: {panic_msg}"
-                    );
-                    crate::Error::Internal("handler panicked".to_string()).into_response()
+                    Cause::new(cause)
+                        .attach(crate::response::internal_error("Internal server error"))
                 }
             }
         }
@@ -384,19 +385,6 @@ async fn handle_request(
 
     add_standard_headers(&mut response, origin.as_deref(), state.config.server());
     response
-        .headers_mut()
-        .insert("X-Request-Id", request_id.to_string().parse().unwrap());
-    let elapsed = start.elapsed();
-    info!(
-        method = %method,
-        path = %path,
-        status = response.status().as_u16(),
-        latency_ms = elapsed.as_secs_f64() * 1000.0,
-        request_id = %request_id,
-        remote_addr = %remote_addr,
-        "request completed"
-    );
-    Ok(response)
 }
 
 /// Bind, start accepting connections, and return a handle.
