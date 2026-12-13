@@ -2,6 +2,9 @@
 
 use hyper::StatusCode;
 
+mod cause;
+pub use cause::Cause;
+
 /// Error type for runway operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -136,7 +139,6 @@ impl Error {
         let message = if busy {
             "database_busy".to_string()
         } else if status.is_server_error() {
-            tracing::error!("Internal error: {self}");
             "Internal server error".to_string()
         } else {
             self.to_string()
@@ -154,11 +156,12 @@ impl Error {
         if let Some(challenge) = challenge {
             builder = builder.header("WWW-Authenticate", challenge);
         }
-        builder
+        let response = builder
             .body(crate::response::Body::full(bytes::Bytes::from(
                 body.to_string(),
             )))
-            .unwrap()
+            .expect("static error response");
+        Cause::from(&self).attach(response)
     }
 }
 

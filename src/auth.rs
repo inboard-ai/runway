@@ -205,8 +205,7 @@ impl Mint {
                 }
             };
 
-        encode(&header, &claims, &encoding_key)
-            .map_err(|e| Error::Internal(format!("Token creation failed: {e}")))
+        encode(&header, &claims, &encoding_key).map_err(Error::Jwt)
     }
 }
 

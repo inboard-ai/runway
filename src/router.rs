@@ -136,6 +136,7 @@ pub type Handler = Box<dyn Fn(Context) -> BoxFuture<'static, Result<HttpResponse
 
 /// A registered route with method-specific handlers.
 struct RouteEntry {
+    pattern: String,
     handlers: HashMap<Method, Handler>,
     /// Body limits, in bytes, that replace the server's default for a method.
     body_limits: HashMap<Method, usize>,
@@ -148,7 +149,7 @@ pub struct Router {
     path_index: HashMap<String, usize>,
     pub(crate) operations: Vec<crate::operation::Meta>,
     upgrade_routes: matchit::Router<usize>,
-    upgrade_entries: Vec<crate::upgrade::Handler>,
+    upgrade_entries: Vec<(String, crate::upgrade::Handler)>,
 }
 
 impl Router {
@@ -183,6 +184,7 @@ impl Router {
         } else {
             let idx = self.entries.len();
             self.entries.push(RouteEntry {
+                pattern: path.to_owned(),
                 handlers: HashMap::new(),
                 body_limits: HashMap::new(),
             });
@@ -198,7 +200,11 @@ impl Router {
         };
 
         // Add handler for this method
-        let boxed: Handler = Box::new(move |ctx| Box::pin(handler(ctx)));
+        let handler = Arc::new(handler);
+        let boxed: Handler = Box::new(move |ctx| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(ctx).await })
+        });
         self.entries[entry_idx].handlers.insert(method, boxed);
     }
 
@@ -294,9 +300,10 @@ impl Router {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let idx = self.upgrade_entries.len();
-        self.upgrade_entries.push(Arc::new(move |ctx, upgraded| {
-            Box::pin(handler(ctx, upgraded))
-        }));
+        self.upgrade_entries.push((
+            path.to_owned(),
+            Arc::new(move |ctx, upgraded| Box::pin(handler(ctx, upgraded))),
+        ));
         if let Err(e) = self.upgrade_routes.insert(path, idx) {
             if cfg!(debug_assertions) {
                 panic!("conflicting upgrade route pattern \"{path}\": {e}");
@@ -376,7 +383,7 @@ pub struct Handle {
     routes: matchit::Router<usize>,
     entries: Vec<RouteEntry>,
     upgrade_routes: matchit::Router<usize>,
-    upgrade_entries: Vec<crate::upgrade::Handler>,
+    upgrade_entries: Vec<(String, crate::upgrade::Handler)>,
 }
 
 impl Router {
@@ -405,6 +412,16 @@ pub enum RouteMatch<'a> {
 }
 
 impl Handle {
+    /// Log only registered patterns. A path parameter can be a credential.
+    pub(crate) fn pattern(&self, path: &str, upgrade: bool) -> &str {
+        if upgrade && let Ok(route) = self.upgrade_routes.at(path) {
+            return &self.upgrade_entries[*route.value].0;
+        }
+        self.routes
+            .at(path)
+            .map_or("unmatched", |route| &self.entries[*route.value].pattern)
+    }
+
     /// Match a WebSocket upgrade request to a registered upgrade route.
     pub fn match_upgrade(
         &self,
@@ -412,7 +429,7 @@ impl Handle {
     ) -> Option<(crate::upgrade::Handler, HashMap<String, String>)> {
         match self.upgrade_routes.at(path) {
             Ok(matched) => {
-                let handler = Arc::clone(&self.upgrade_entries[*matched.value]);
+                let handler = Arc::clone(&self.upgrade_entries[*matched.value].1);
                 let params = matched
                     .params
                     .iter()
